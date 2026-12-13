@@ -3,6 +3,7 @@
 //   npm run start:all                  # web (HTTP)
 //   npm run start:all -- --secure      # web also on HTTPS :4443 -- needed for tilt on phones
 //   npm run start:all -- --tunnel      # ...plus a Cloudflare tunnel, for playing off the LAN
+//   npm run start:all -- --log         # also write every line to data/host-keeper/launcher.log
 //
 // Unknown flags are ignored, so an older scheduled task still passing --no-discord (from when this
 // also ran a Discord bot) starts exactly what it always did.
@@ -33,13 +34,29 @@ const { spawn, execFileSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const { namedTunnel } = require('./lib/tunnelConfig');
-const { STOP_REQUEST } = require('./lib/hostKeeper');
+const { KEEPER_DIR, STOP_REQUEST } = require('./lib/hostKeeper');
 
 const args = process.argv.slice(2);
 const has = (flag) => args.includes(`--${flag}`);
 const secure = has('secure');
 const wantWeb = !has('no-web');
 const wantTunnel = has('tunnel');
+
+// --log: every line also goes to data/host-keeper/launcher.log. The scheduled task passes it
+// because it runs whether or not anyone is signed in (install-autostart.ps1), and a task like that
+// gets no console window: without the file, the server's own account of why it fell over went
+// nowhere. Rotated at 1 MB like the keeper's log, keeping one old copy.
+const LOG = has('log') ? path.join(KEEPER_DIR, 'launcher.log') : null;
+const LOG_MAX_BYTES = 1024 * 1024;
+if (LOG) fs.mkdirSync(KEEPER_DIR, { recursive: true });
+function logLine(line) {
+  try {
+    if (fs.existsSync(LOG) && fs.statSync(LOG).size > LOG_MAX_BYTES) fs.renameSync(LOG, `${LOG}.1`);
+    fs.appendFileSync(LOG, `${new Date().toISOString()} ${line}\n`);
+  } catch {
+    /* a log that cannot be written must not take the site down */
+  }
+}
 
 const ROOT = path.join(__dirname, '..');
 // ANSI colours keep the interleaved output legible; harmless if the terminal ignores them.
@@ -51,6 +68,7 @@ let shuttingDown = false;
 
 function say(tag, line) {
   process.stdout.write(`${COLOURS[tag] || ''}[${tag}]${RESET} ${line}\n`);
+  if (LOG) logLine(`[${tag}] ${line}`);
 }
 
 /**
