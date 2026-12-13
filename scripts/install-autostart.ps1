@@ -1,7 +1,8 @@
 # Registers the scheduled tasks that keep this machine serving:
 #
-#   'Guess the Character'          the web app with its tunnel, from logon, with a five-minute
-#                                  watchdog -- see the notes below for what the watchdog relies on.
+#   'Guess the Character'          the web app with its tunnel, with a five-minute watchdog that
+#                                  also brings it up after a reboot, signed in or not -- see the
+#                                  notes below. Its output is data\host-keeper\launcher.log.
 #   'Guess the Character (keeper)' scripts/host-keeper.js every two minutes: deploys each merge to
 #                                  main once no game is in progress, and restarts a site that is
 #                                  running but has stopped answering. Its log is
@@ -16,6 +17,10 @@
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Remove
+#   powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Interactive
+#
+# -Interactive registers them the old way, running only while you are signed in (with a console
+# window for the launcher). Only for a machine where the default is refused; see "signed in or not".
 #
 # Safe to re-run with everything up: re-registering a task does not stop a running instance.
 #
@@ -25,11 +30,28 @@
 # and sends you debugging the wrong process. start-all already supervises the pair and stops
 # them together, so let it own both.
 #
-# No admin needed: this runs as you, at your logon, which is also when your user profile (and so
-# ~/.cloudflared/config.yml) is actually readable. A LocalSystem service cannot see that file --
-# that is the other half of the same trap.
+# Runs as YOU, not as a service: your user profile (and so ~/.cloudflared/config.yml) is readable
+# to your own account and not to LocalSystem -- that is the other half of the same trap.
+#
+# SIGNED IN OR NOT. Both tasks use an S4U principal ("run whether user is logged on or not", "do
+# not store password"): Task Scheduler gets your token when a trigger fires, with nobody signed in.
+# That is what the December outage settled -- Windows Update restarted the host at 2:45am, nobody
+# signed in for two and a half days, and an Interactive task never fires while nobody is signed in,
+# watchdog included. (Pokemondle, on the same machine, stayed up: it is a service.) What S4U costs:
+#   - No window. The launcher writes data\host-keeper\launcher.log instead (start-all --log).
+#   - No network credentials and no encrypted secrets (DPAPI, so Credential Manager). Nothing here
+#     needs them: the repo is public, so the keeper's `git fetch` needs no sign-in (checked with
+#     the credential helper switched off), and cloudflared's tunnel credentials are a plain file.
+#     A private repo would break deploys, quietly but in keeper.log ("Could not check main").
+#   - Your account needs "Log on as a batch job", which Administrators have by default.
+# Microsoft documents S4U for your own account as needing no password and no admin prompt; if
+# registering is refused here, try an elevated prompt, and failing that -Interactive puts back the
+# old behaviour, outage and all.
+#
+# No at-startup trigger: that one does need elevation, and the five-minute watchdog below already
+# fires after a reboot with nobody signed in, so the site is back within five minutes of boot.
 
-param([switch]$Remove)
+param([switch]$Remove, [switch]$Interactive)
 
 $ErrorActionPreference = 'Stop'
 $TaskName = 'Guess the Character'
@@ -67,11 +89,15 @@ function Install-Task([string]$name, [hashtable]$definition) {
     }
 }
 
+$user = "$env:USERDOMAIN\$env:USERNAME"
+$logonType = if ($Interactive) { 'Interactive' } else { 'S4U' }
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType $logonType -RunLevel Limited
+
 $node = (Get-Command node).Source
 $action = New-ScheduledTaskAction -Execute $node `
-    -Argument 'scripts\start-all.js --secure --tunnel' `
+    -Argument 'scripts\start-all.js --secure --tunnel --log' `
     -WorkingDirectory $root
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 
 # ExecutionTimeLimit zero means "never time it out": this is a server, not a batch job, and the
 # default three-day cap would silently kill it mid-party. RestartCount does NOT cover a crash --
@@ -90,12 +116,10 @@ $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAM
 # tick starts a second stack that loses the race for :4180. Stop the task, or run the hand-started
 # one with this task disabled.
 #
-# What the watchdog CANNOT cover: the task runs only while you are logged on (Interactive). The
-# October outage that settled this was Windows Update restarting the machine at 5am -- twice --
-# and nobody logging on until 1pm, so no trigger fired at all and the site was dark for eight
-# hours. Surviving that means running whether logged on or not (an S4U principal, plus an
-# at-startup trigger), which needs an elevated prompt and changes how the task authenticates. It
-# is deliberately not done here; make it a decision, not a side effect of re-running this script.
+# Under S4U this watchdog is also what starts the site after a reboot (see "signed in or not" at
+# the top). Before that, the task ran only while someone was signed in, and Windows Update
+# restarts left the site dark until someone did: eight hours twice in October, two and a half
+# days in December. The logon trigger stays as the quicker start when someone does sign in.
 $triggers = @(
     $trigger,
     (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5))
@@ -106,20 +130,21 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
     -MultipleInstances IgnoreNew
 
 Install-Task $TaskName @{
-    Action = $action; Trigger = $triggers; Settings = $settings
-    Description = 'Starts the Guess the Character web server and its named Cloudflare tunnel at logon.'
+    Action = $action; Trigger = $triggers; Settings = $settings; Principal = $principal
+    Description = 'Starts the Guess the Character web server and its named Cloudflare tunnel, signed in or not, and restarts them if they exit.'
 }
 
 # The keeper. A short job every two minutes rather than a long-running process, so there is no
 # second thing to keep alive: a run that crashes is simply followed by the next one.
 #
 # Under `conhost --headless` because a console program started by an interactive task opens a
-# window, and one flashing up every two minutes on the host's desktop is not acceptable. (The
-# launcher's own window is a single one that stays.)
+# window, and one flashing up every two minutes on the host's desktop is not acceptable. An S4U
+# task has no desktop to open one on, so there it is only kept for -Interactive.
 #
 # ExecutionTimeLimit covers the slowest run, a deploy with `npm ci` (which host-keeper.js itself
 # caps at 15 minutes). IgnoreNew so a slow run is never joined by a second one halfway through a
-# deploy. Interactive like the launcher, so it runs as you and git sees your credentials and config.
+# deploy. Same principal as the launcher: it runs as you, so git sees your config, and it has to be
+# able to stop, start, disable and enable the launcher's task, which is yours.
 $keeperAction = New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\conhost.exe') `
     -Argument "--headless `"$node`" scripts\host-keeper.js" `
     -WorkingDirectory $root
@@ -129,7 +154,7 @@ $keeperSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontSto
     -MultipleInstances IgnoreNew
 
 Install-Task $KeeperTaskName @{
-    Action = $keeperAction; Trigger = $keeperTrigger; Settings = $keeperSettings
+    Action = $keeperAction; Trigger = $keeperTrigger; Settings = $keeperSettings; Principal = $principal
     Description = 'Deploys merges to main and restarts the Guess the Character site if it stops answering (scripts/host-keeper.js).'
 }
 
